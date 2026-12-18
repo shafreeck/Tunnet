@@ -32,13 +32,17 @@ impl HelperClient {
         Self
     }
 
-    fn send_request(&self, req: Request) -> Result<Response, Box<dyn Error>> {
-        let max_retries = 5;
+    fn send_request(
+        &self,
+        req: Request,
+        read_timeout: std::time::Duration,
+        max_retries: usize,
+    ) -> Result<Response, Box<dyn Error>> {
         let mut retry_count = 0;
         let req_str = serde_json::to_string(&req)?;
 
         loop {
-            let result = self.attempt_send(&req_str);
+            let result = self.attempt_send(&req_str, read_timeout);
             match result {
                 Ok(resp) => return Ok(resp),
                 Err(e) => {
@@ -53,13 +57,17 @@ impl HelperClient {
     }
 
     #[cfg(unix)]
-    fn attempt_send(&self, req_str: &str) -> Result<Response, Box<dyn Error>> {
+    fn attempt_send(
+        &self,
+        req_str: &str,
+        read_timeout: std::time::Duration,
+    ) -> Result<Response, Box<dyn Error>> {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixStream;
         use std::time::Duration;
 
         let mut stream = UnixStream::connect(SOCKET_PATH)?;
-        stream.set_read_timeout(Some(Duration::from_millis(1500)))?;
+        stream.set_read_timeout(Some(read_timeout))?;
         stream.set_write_timeout(Some(Duration::from_millis(1500)))?;
 
         stream.write_all(req_str.as_bytes())?;
@@ -75,7 +83,11 @@ impl HelperClient {
     }
 
     #[cfg(windows)]
-    fn attempt_send(&self, req_str: &str) -> Result<Response, Box<dyn Error>> {
+    fn attempt_send(
+        &self,
+        req_str: &str,
+        _read_timeout: std::time::Duration,
+    ) -> Result<Response, Box<dyn Error>> {
         use std::io::{BufRead, BufReader, Write};
 
         let mut file = std::fs::OpenOptions::new()
@@ -128,7 +140,7 @@ impl HelperClient {
             command: "start".to_string(),
             payload: Some(payload_str),
         };
-        let resp = self.send_request(req)?;
+        let resp = self.send_request(req, std::time::Duration::from_secs(10), 2)?;
         if resp.status == "success" {
             Ok(())
         } else {
@@ -141,7 +153,7 @@ impl HelperClient {
             command: "stop".to_string(),
             payload: None,
         };
-        let resp = self.send_request(req)?;
+        let resp = self.send_request(req, std::time::Duration::from_secs(10), 2)?;
         if resp.status == "success" {
             Ok(())
         } else {
@@ -155,7 +167,7 @@ impl HelperClient {
             payload: None,
         };
         // If connection fails, it returns Err, which means not running (or socket issue)
-        let resp = self.send_request(req)?;
+        let resp = self.send_request(req, std::time::Duration::from_millis(1500), 5)?;
         Ok(resp.status == "running")
     }
 
@@ -164,7 +176,7 @@ impl HelperClient {
             command: "version".to_string(),
             payload: None,
         };
-        let resp = self.send_request(req)?;
+        let resp = self.send_request(req, std::time::Duration::from_millis(1500), 5)?;
         Ok(resp.message)
     }
 }

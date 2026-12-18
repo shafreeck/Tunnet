@@ -383,6 +383,8 @@ impl<R: Runtime> ProxyService<R> {
             .join("helper_config.json");
 
         // All platforms: Dual Instance (Privileged Helper for TUN)
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables, unused_assignments))]
+        let mut tun_ipv6_enabled = false;
         if tun_mode {
             // Allocate a separate port for Helper API
             let mut helper_port = None;
@@ -407,7 +409,7 @@ impl<R: Runtime> ProxyService<R> {
                 *self.helper_api_port.lock().unwrap() = Some(hp);
             }
 
-            self.write_config(
+            tun_ipv6_enabled = self.write_config(
                 node_opt.as_ref(),
                 crate::config::ConfigMode::TunOnly,
                 &routing_mode,
@@ -418,7 +420,7 @@ impl<R: Runtime> ProxyService<R> {
                 .map_err(|e| e.to_string())?;
         }
 
-        self.write_config(
+        let _ = self.write_config(
             node_opt.as_ref(),
             crate::config::ConfigMode::SystemProxyOnly,
             &routing_mode,
@@ -603,7 +605,12 @@ impl<R: Runtime> ProxyService<R> {
 
                         if let Some(mut file) = file {
                             use tokio::io::{AsyncBufReadExt, AsyncSeekExt, BufReader as AsyncBufReader, SeekFrom};
-                            let _ = file.seek(SeekFrom::End(0)).await;
+                            let mut pos = file.seek(SeekFrom::End(0)).await.unwrap_or(0);
+                            #[cfg(unix)]
+                            let mut current_ino = {
+                                use std::os::unix::fs::MetadataExt;
+                                file.metadata().await.ok().map(|m| m.ino())
+                            };
                             let mut reader = AsyncBufReader::new(file);
                             loop {
                                 if !log_running_clone.load(std::sync::atomic::Ordering::SeqCst) {
@@ -614,8 +621,39 @@ impl<R: Runtime> ProxyService<R> {
                                     Ok(0) => {
                                         tokio::time::sleep(tokio::time::Duration::from_millis(200))
                                             .await;
+                                        if let Ok(meta) = tokio::fs::metadata(&log_path_clone).await {
+                                            let rotated = {
+                                                #[cfg(unix)]
+                                                {
+                                                    use std::os::unix::fs::MetadataExt;
+                                                    meta.len() < pos
+                                                        || current_ino
+                                                            .map(|ino| meta.ino() != ino)
+                                                            .unwrap_or(false)
+                                                }
+                                                #[cfg(not(unix))]
+                                                {
+                                                    meta.len() < pos
+                                                }
+                                            };
+                                            if rotated {
+                                                if let Ok(new_file) =
+                                                    tokio::fs::File::open(&log_path_clone).await
+                                                {
+                                                    #[cfg(unix)]
+                                                    {
+                                                        use std::os::unix::fs::MetadataExt;
+                                                        current_ino =
+                                                            new_file.metadata().await.ok().map(|m| m.ino());
+                                                    }
+                                                    pos = 0;
+                                                    reader = AsyncBufReader::new(new_file);
+                                                }
+                                            }
+                                        }
                                     }
-                                    Ok(_) => {
+                                    Ok(n) => {
+                                        pos += n as u64;
                                         let message = line.trim();
                                         if !message.is_empty() {
                                             // REFACTOR: Instead of pushing via IPC (emit_to), we buffer for polling
@@ -682,8 +720,12 @@ impl<R: Runtime> ProxyService<R> {
                                     continue;
                                 }
                                 let s = service.trim();
+                                let mut args = vec!["-setdnsservers", s, "8.8.8.8", "223.5.5.5"];
+                                if tun_ipv6_enabled {
+                                    args.push("2001:4860:4860::8888");
+                                }
                                 let _ = std::process::Command::new("/usr/sbin/networksetup")
-                                    .args(["-setdnsservers", s, "8.8.8.8", "223.5.5.5", "2001:4860:4860::8888"])
+                                    .args(&args)
                                     .output();
                             }
                         }
@@ -1871,7 +1913,7 @@ impl<R: Runtime> ProxyService<R> {
         _routing_mode: &str,
         settings: &crate::settings::AppSettings,
         clash_api_port: Option<u16>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let tun_mode = mode == crate::config::ConfigMode::TunOnly
             || mode == crate::config::ConfigMode::Combined;
         let app_local_data = self.app.path().app_local_data_dir().unwrap();
@@ -1914,16 +1956,20 @@ impl<R: Runtime> ProxyService<R> {
             }
         }
 
+        let mut tun_ipv6_enabled = false;
         if tun_mode {
-            // CRITICAL FIX: To prevent IPv6 leak, we must enable IPv6 address for TUN
-            // even if dns_strategy is "prefer_ipv4". Only disable if explicitly "only4".
-            let ipv6_enabled = settings.dns_strategy != "only4";
+            let host_has_ipv6 = has_physical_global_ipv6();
+            tun_ipv6_enabled = should_enable_tun_ipv6(&settings.dns_strategy, host_has_ipv6);
+            info!(
+                "TUN IPv6 enabled: {} (dns_strategy={}, host_has_global_ipv6={})",
+                tun_ipv6_enabled, settings.dns_strategy, host_has_ipv6
+            );
             // Force a safe MTU for maximum compatibility, especially with DoH/CDN nodes
             let mut mtu = settings.tun_mtu;
             if mtu > 1500 || mtu == 0 {
                 mtu = 1500;
             }
-            cfg = cfg.with_tun_inbound(mtu, settings.tun_stack.clone(), ipv6_enabled, settings.strict_route);
+            cfg = cfg.with_tun_inbound(mtu, settings.tun_stack.clone(), tun_ipv6_enabled, settings.strict_route);
         }
 
         let listen = if settings.allow_lan {
@@ -2213,6 +2259,18 @@ impl<R: Runtime> ProxyService<R> {
                     ..Default::default()
                 },
             );
+
+            // Prevent packets targeting the TUN interface itself (e.g., fd00::1 / 172.19.0.1)
+            // from matching ip_is_private -> direct and forming a routing loop.
+            let mut tun_self_cidrs = vec![crate::config::TUN_IPV4_CIDR.to_string()];
+            if tun_ipv6_enabled {
+                tun_self_cidrs.push(crate::config::TUN_IPV6_CIDR.to_string());
+            }
+            final_rules.push(crate::config::RouteRule {
+                ip_cidr: Some(tun_self_cidrs),
+                action: Some("reject".to_string()),
+                ..Default::default()
+            });
         }
 
         // (Removed early IPv6 reject rule to allow user rules and global proxy to take precedence)
@@ -2225,7 +2283,7 @@ impl<R: Runtime> ProxyService<R> {
                 // In Global mode, also make DNS go through proxy for safety
                 if let Some(dns) = &mut cfg.dns {
                     for server in &mut dns.servers {
-                        if server.tag == "google" {
+                        if server.tag == "google" || server.tag.starts_with("dns-remote-") {
                             server.detour = Some("proxy".to_string());
                         }
                     }
@@ -2236,7 +2294,7 @@ impl<R: Runtime> ProxyService<R> {
                 // In Direct mode, also make DNS direct
                 if let Some(dns) = &mut cfg.dns {
                     for server in &mut dns.servers {
-                        if server.tag == "google" {
+                        if server.tag == "google" || server.tag.starts_with("dns-remote-") {
                             server.detour = Some("direct".to_string());
                         }
                     }
@@ -2446,7 +2504,7 @@ impl<R: Runtime> ProxyService<R> {
         let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
         let config_path = app_local_data.join("config.json");
         std::fs::write(&config_path, json).map_err(|e| e.to_string())?;
-        Ok(())
+        Ok(tun_ipv6_enabled)
     }
 
     pub async fn refresh_geodata(&self) -> Result<(), String> {
@@ -4404,5 +4462,75 @@ impl<R: Runtime> ProxyService<R> {
 impl<R: Runtime> Drop for ProxyService<R> {
     fn drop(&mut self) {
         self.stop_proxy_sync();
+    }
+}
+
+fn is_global_unicast_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    let segs = ip.segments();
+    // Global Unicast IPv6 is 2000::/3 (excludes ::, ::1, fe80::/10, fc00::/7 ULA like fd00::1, ff00::/8)
+    let is_2000_slash_3 = (segs[0] & 0xe000) == 0x2000;
+    // Exclude RFC 3849 documentation prefix 2001:db8::/32
+    let is_doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
+    is_2000_slash_3 && !is_doc
+}
+
+fn has_physical_global_ipv6() -> bool {
+    // Pure OS routing table lookup via UDP connect (sends zero packets).
+    // If only ULA TUN (fd00::1) or link-local exists, local_addr() will NOT be 2000::/3.
+    let probes = ["[2400:3200::1]:53", "[2001:4860:4860::8888]:53"];
+    for target in probes {
+        if let Ok(sock) = std::net::UdpSocket::bind("[::]:0") {
+            if sock.connect(target).is_ok() {
+                if let Ok(std::net::SocketAddr::V6(local)) = sock.local_addr() {
+                    if is_global_unicast_ipv6(*local.ip()) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn should_enable_tun_ipv6(dns_strategy: &str, host_has_global_ipv6: bool) -> bool {
+    match dns_strategy {
+        "only4" => false,
+        "ipv6" | "only6" => true,
+        _ => host_has_global_ipv6,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv6Addr;
+
+    #[test]
+    fn detects_global_unicast_ipv6_addresses() {
+        assert!(is_global_unicast_ipv6("2409:8c60:2500::1".parse::<Ipv6Addr>().unwrap()));
+        assert!(is_global_unicast_ipv6("2001:4860:4860::8888".parse::<Ipv6Addr>().unwrap()));
+
+        assert!(!is_global_unicast_ipv6(Ipv6Addr::UNSPECIFIED));
+        assert!(!is_global_unicast_ipv6(Ipv6Addr::LOCALHOST));
+        assert!(!is_global_unicast_ipv6("fd00::1".parse::<Ipv6Addr>().unwrap()));
+        assert!(!is_global_unicast_ipv6("fc00::1".parse::<Ipv6Addr>().unwrap()));
+        assert!(!is_global_unicast_ipv6("fe80::1".parse::<Ipv6Addr>().unwrap()));
+        assert!(!is_global_unicast_ipv6("ff02::1".parse::<Ipv6Addr>().unwrap()));
+        assert!(!is_global_unicast_ipv6("2001:db8::1".parse::<Ipv6Addr>().unwrap()));
+    }
+
+    #[test]
+    fn decides_tun_ipv6_based_on_strategy_and_host_capability() {
+        assert!(!should_enable_tun_ipv6("only4", true));
+        assert!(!should_enable_tun_ipv6("only4", false));
+
+        assert!(!should_enable_tun_ipv6("ipv4", false));
+        assert!(should_enable_tun_ipv6("ipv4", true));
+
+        assert!(should_enable_tun_ipv6("ipv6", false));
+        assert!(should_enable_tun_ipv6("ipv6", true));
+
+        assert!(should_enable_tun_ipv6("only6", false));
+        assert!(should_enable_tun_ipv6("only6", true));
     }
 }

@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+pub const TUN_IPV4_CIDR: &str = "172.19.0.1/30";
+pub const TUN_IPV6_CIDR: &str = "fd00::1/126";
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SingBoxConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -397,27 +400,33 @@ impl SingBoxConfig {
         let strategy = match dns_strategy {
             "ipv4" => "prefer_ipv4",
             "ipv6" => "prefer_ipv6",
+            "only4" => "ipv4_only",
+            "only6" => "ipv6_only",
             _ => dns_strategy,
+        };
+
+        let primary_dns_tag = servers
+            .first()
+            .map(|s| s.tag.clone())
+            .unwrap_or_else(|| "local".to_string());
+
+        let dns_inbounds = match mode {
+            ConfigMode::TunOnly => vec!["tun-in".to_string()],
+            ConfigMode::SystemProxyOnly => vec!["mixed-in".to_string()],
+            ConfigMode::Combined => vec!["tun-in".to_string(), "mixed-in".to_string()],
         };
 
         let dns = DnsConfig {
             servers,
             rules: vec![DnsRule {
-                inbound: Some(vec![match mode {
-                    ConfigMode::TunOnly => "tun-in".to_string(),
-                    _ => "mixed-in".to_string(),
-                }]),
+                inbound: Some(dns_inbounds),
                 outbound: None,
                 domain: None,
                 domain_suffix: None,
                 domain_keyword: None,
                 ip_cidr: None,
                 rule_set: None,
-                server: Some(if user_servers.is_empty() {
-                    "google".to_string()
-                } else {
-                    "dns-0".to_string()
-                }),
+                server: Some(primary_dns_tag),
             }],
             strategy: Some(strategy.to_string()),
         };
@@ -512,9 +521,19 @@ impl SingBoxConfig {
         strict_route: bool,
     ) -> Self {
         let addresses = if ipv6_enabled {
-            vec!["172.19.0.1/30".to_string(), "fd00::1/126".to_string()]
+            vec![TUN_IPV4_CIDR.to_string(), TUN_IPV6_CIDR.to_string()]
         } else {
-            vec!["172.19.0.1/30".to_string()]
+            vec![TUN_IPV4_CIDR.to_string()]
+        };
+
+        let route_exclude_address = if ipv6_enabled {
+            Some(vec![
+                "fc00::/7".to_string(),
+                "fe80::/10".to_string(),
+                "ff00::/8".to_string(),
+            ])
+        } else {
+            None
         };
 
         self.inbounds.push(Inbound {
@@ -530,7 +549,7 @@ impl SingBoxConfig {
             endpoint_independent_nat: None,
             address: Some(addresses),
             route_address: None,
-            route_exclude_address: None,
+            route_exclude_address,
             stack: Some(stack),
             interface_name: None,
             mtu: Some(mtu),
@@ -1147,5 +1166,65 @@ impl SingBoxConfig {
             domain_strategy: None,
         });
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dns_rule_references_actual_primary_remote_server_tag() {
+        let cfg = SingBoxConfig::new(None, ConfigMode::TunOnly, "8.8.8.8\n1.1.1.1", "ipv4", "proxy");
+        let dns = cfg.dns.expect("dns config");
+        assert_eq!(dns.strategy.as_deref(), Some("prefer_ipv4"));
+        assert_eq!(dns.rules[0].server.as_deref(), Some("dns-remote-0"));
+        assert!(dns.servers.iter().any(|s| s.tag == "dns-remote-0"));
+    }
+
+    #[test]
+    fn dns_rule_references_actual_private_server_tag() {
+        let cfg = SingBoxConfig::new(None, ConfigMode::SystemProxyOnly, "192.168.1.1", "only4", "proxy");
+        let dns = cfg.dns.expect("dns config");
+        assert_eq!(dns.strategy.as_deref(), Some("ipv4_only"));
+        assert_eq!(dns.rules[0].server.as_deref(), Some("dns-local-0"));
+        let local_srv = dns.servers.iter().find(|s| s.tag == "dns-local-0").unwrap();
+        assert_eq!(local_srv.detour.as_deref(), Some("direct"));
+    }
+
+    #[test]
+    fn dns_rule_falls_back_to_google_when_servers_empty() {
+        let cfg = SingBoxConfig::new(None, ConfigMode::Combined, "", "only6", "proxy");
+        let dns = cfg.dns.expect("dns config");
+        assert_eq!(dns.strategy.as_deref(), Some("ipv6_only"));
+        assert_eq!(dns.rules[0].server.as_deref(), Some("google"));
+        assert_eq!(
+            dns.rules[0].inbound.as_deref(),
+            Some(&["tun-in".to_string(), "mixed-in".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn tun_inbound_configures_ipv6_exclusions_only_when_enabled() {
+        let cfg_v6 = SingBoxConfig::new(None, ConfigMode::TunOnly, "", "ipv6", "proxy")
+            .with_tun_inbound(1500, "gvisor".to_string(), true, true);
+        let tun_v6 = &cfg_v6.inbounds[0];
+        assert_eq!(
+            tun_v6.address.as_deref(),
+            Some(&[TUN_IPV4_CIDR.to_string(), TUN_IPV6_CIDR.to_string()][..])
+        );
+        assert_eq!(
+            tun_v6.route_exclude_address.as_deref(),
+            Some(&["fc00::/7".to_string(), "fe80::/10".to_string(), "ff00::/8".to_string()][..])
+        );
+
+        let cfg_v4 = SingBoxConfig::new(None, ConfigMode::TunOnly, "", "only4", "proxy")
+            .with_tun_inbound(1500, "gvisor".to_string(), false, true);
+        let tun_v4 = &cfg_v4.inbounds[0];
+        assert_eq!(
+            tun_v4.address.as_deref(),
+            Some(&[TUN_IPV4_CIDR.to_string()][..])
+        );
+        assert!(tun_v4.route_exclude_address.is_none());
     }
 }

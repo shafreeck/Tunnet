@@ -27,23 +27,150 @@ struct Response {
 }
 
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufRead, BufReader};
+
+const MAX_LIBBOX_LOG_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_HELPER_LOG_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
+
+fn backup_log_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".1");
+    PathBuf::from(os)
+}
+
+struct RotatingLogSink {
+    path: Option<PathBuf>,
+    file: Option<File>,
+    written: u64,
+    max_bytes: u64,
+    unix_mode: Option<u32>,
+}
+
+impl RotatingLogSink {
+    fn new(max_bytes: u64, unix_mode: Option<u32>) -> Self {
+        Self {
+            path: None,
+            file: None,
+            written: 0,
+            max_bytes,
+            unix_mode,
+        }
+    }
+
+    fn open_file(path: &Path, truncate: bool, unix_mode: Option<u32>) -> std::io::Result<File> {
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).write(true);
+        if truncate {
+            opts.truncate(true);
+        } else {
+            opts.append(true);
+        }
+        let file = opts.open(path)?;
+        #[cfg(unix)]
+        if let Some(mode) = unix_mode {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(fs::Permissions::from_mode(mode));
+        }
+        #[cfg(not(unix))]
+        let _ = unix_mode;
+        Ok(file)
+    }
+
+    fn open_target(&mut self, path: PathBuf, truncate: bool) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+            #[cfg(unix)]
+            if self.unix_mode.is_some() {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o777));
+            }
+        }
+
+        if !truncate {
+            if let Ok(meta) = fs::metadata(&path) {
+                if meta.len() >= self.max_bytes {
+                    let backup = backup_log_path(&path);
+                    let _ = fs::remove_file(&backup);
+                    let _ = fs::rename(&path, &backup);
+                }
+            }
+        }
+
+        let file = Self::open_file(&path, truncate, self.unix_mode)?;
+        let written = if truncate {
+            0
+        } else {
+            file.metadata().map(|m| m.len()).unwrap_or(0)
+        };
+
+        self.path = Some(path);
+        self.file = Some(file);
+        self.written = written;
+        Ok(())
+    }
+
+    fn clear_target(&mut self) {
+        if let Some(mut f) = self.file.take() {
+            let _ = f.flush();
+        }
+        self.path = None;
+        self.written = 0;
+    }
+
+    fn rotate(&mut self) {
+        if let Some(mut f) = self.file.take() {
+            let _ = f.flush();
+        }
+        let Some(path) = self.path.as_ref() else {
+            return;
+        };
+        let backup = backup_log_path(path);
+        #[cfg(unix)]
+        {
+            let _ = fs::rename(path, &backup);
+        }
+        #[cfg(windows)]
+        {
+            let _ = fs::copy(path, &backup);
+        }
+        if let Ok(file) = Self::open_file(path, true, self.unix_mode) {
+            self.file = Some(file);
+            self.written = 0;
+        }
+    }
+
+    fn write_bytes(&mut self, data: &[u8]) {
+        if self.file.is_none() || data.is_empty() {
+            return;
+        }
+        if self.written > 0 && self.written.saturating_add(data.len() as u64) > self.max_bytes {
+            self.rotate();
+        }
+        if let Some(file) = self.file.as_mut() {
+            if file.write_all(data).is_ok() {
+                let _ = file.flush();
+                self.written = self.written.saturating_add(data.len() as u64);
+            }
+        }
+    }
+}
 
 struct AppState {
-    log_writer: Mutex<Option<BufWriter<File>>>,
+    helper_log: Mutex<RotatingLogSink>,
     proxy_running: Mutex<bool>,
-    libbox_log_file: Mutex<Option<File>>,
+    libbox_log_sink: Arc<Mutex<RotatingLogSink>>,
+    pending_libbox_log_fd: Mutex<Option<i64>>,
 }
 
 fn log(state: &Arc<AppState>, msg: &str) {
-    let mut writer_guard = state.log_writer.lock().unwrap();
-    if let Some(writer) = writer_guard.as_mut() {
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let _ = writeln!(writer, "[{}] {}", timestamp, msg);
-        let _ = writer.flush();
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let line = format!("[{}] {}\n", timestamp, msg);
+    if let Ok(mut sink) = state.helper_log.lock() {
+        sink.write_bytes(line.as_bytes());
     }
 }
 
@@ -216,17 +343,65 @@ async fn initialize_app_state() -> Result<Arc<AppState>, Box<dyn Error>> {
         PathBuf::from("/tmp/tunnet-helper.log")
     };
 
-    let log_file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .ok()
-        .map(|f| BufWriter::new(f));
+    let mut helper_log = RotatingLogSink::new(MAX_HELPER_LOG_BYTES, None);
+    let _ = helper_log.open_target(log_path, false);
+
+    let libbox_log_sink = Arc::new(Mutex::new(RotatingLogSink::new(
+        MAX_LIBBOX_LOG_BYTES,
+        Some(0o666),
+    )));
+
+    let pending_libbox_log_fd = match os_pipe::pipe() {
+        Ok((reader, writer)) => {
+            #[cfg(unix)]
+            let fd = {
+                use std::os::unix::io::IntoRawFd;
+                writer.into_raw_fd() as i64
+            };
+            #[cfg(windows)]
+            let fd = {
+                use std::os::windows::io::IntoRawHandle;
+                writer.into_raw_handle() as i64
+            };
+
+            let sink_clone = libbox_log_sink.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(reader);
+                loop {
+                    let buf = match reader.fill_buf() {
+                        Ok([]) => break,
+                        Ok(b) => b,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    };
+
+                    let take_len = if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+                        (nl + 1).min(MAX_LOG_LINE_BYTES)
+                    } else {
+                        buf.len().min(MAX_LOG_LINE_BYTES)
+                    };
+
+                    if let Ok(mut sink) = sink_clone.lock() {
+                        sink.write_bytes(&buf[..take_len]);
+                    }
+                    reader.consume(take_len);
+                }
+            });
+
+            Some(fd)
+        }
+        Err(e) => {
+            let line = format!("[init] Failed to create libbox log pipe: {}\n", e);
+            helper_log.write_bytes(line.as_bytes());
+            None
+        }
+    };
 
     let app_state = Arc::new(AppState {
-        log_writer: Mutex::new(log_file),
+        helper_log: Mutex::new(helper_log),
         proxy_running: Mutex::new(false),
-        libbox_log_file: Mutex::new(None),
+        libbox_log_sink,
+        pending_libbox_log_fd: Mutex::new(pending_libbox_log_fd),
     });
 
     // Verify Libbox linkage
@@ -792,42 +967,18 @@ fn start_libbox(payload: StartPayload, state: &Arc<AppState>) -> Response {
         }
     };
 
-    let mut log_fd = 0;
-
     if !payload.log_path.is_empty() {
-        if let Some(parent) = Path::new(&payload.log_path).parent() {
-            let _ = fs::create_dir_all(parent);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o777));
-            }
-        }
-        match fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&payload.log_path)
-        {
-            Ok(file) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = file.set_permissions(fs::Permissions::from_mode(0o666));
-                }
-
-                #[cfg(unix)]
-                {
-                    use std::os::unix::io::AsRawFd;
-                    log_fd = file.as_raw_fd() as i64;
-                }
-                #[cfg(windows)]
-                {
-                    use std::os::windows::io::AsRawHandle;
-                    log_fd = file.as_raw_handle() as i64;
-                }
-                *state.libbox_log_file.lock().unwrap() = Some(file);
-                log(state, &format!("Logging libbox to {}", payload.log_path));
+        let target_path = PathBuf::from(&payload.log_path);
+        let open_res = {
+            let mut sink = state.libbox_log_sink.lock().unwrap();
+            sink.open_target(target_path, true)
+        };
+        match open_res {
+            Ok(()) => {
+                log(
+                    state,
+                    &format!("Logging libbox to {} (max {} bytes)", payload.log_path, MAX_LIBBOX_LOG_BYTES),
+                );
             }
             Err(e) => {
                 log(
@@ -836,13 +987,25 @@ fn start_libbox(payload: StartPayload, state: &Arc<AppState>) -> Response {
                 );
             }
         }
+    } else if let Ok(mut sink) = state.libbox_log_sink.lock() {
+        sink.clear_target();
     }
+
+    let log_fd = state
+        .pending_libbox_log_fd
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap_or(0);
 
     unsafe {
         let err_ptr = libbox::LibboxStart(c_config.as_ptr(), log_fd);
         if !err_ptr.is_null() {
             let err_msg = CStr::from_ptr(err_ptr).to_string_lossy().into_owned();
             log(state, &format!("LibboxStart failed: {}", err_msg));
+            if let Ok(mut sink) = state.libbox_log_sink.lock() {
+                sink.clear_target();
+            }
             return Response {
                 status: "error".into(),
                 message: err_msg,
@@ -869,6 +1032,9 @@ fn stop_libbox(state: &Arc<AppState>) -> Response {
             // Even if stop failed, we might consider it stopped or in inconsistent state
             // and we still reset the flag to allow retry.
             *state.proxy_running.lock().unwrap() = false;
+            if let Ok(mut sink) = state.libbox_log_sink.lock() {
+                sink.clear_target();
+            }
             return Response {
                 status: "error".into(),
                 message: err_msg,
@@ -876,7 +1042,9 @@ fn stop_libbox(state: &Arc<AppState>) -> Response {
         }
     }
     *state.proxy_running.lock().unwrap() = false;
-    *state.libbox_log_file.lock().unwrap() = None;
+    if let Ok(mut sink) = state.libbox_log_sink.lock() {
+        sink.clear_target();
+    }
 
     log(state, "LibboxStop success");
     Response {
@@ -935,5 +1103,57 @@ fn handle_request(req: Request, state: &Arc<AppState>) -> Response {
             status: "error".into(),
             message: "Unknown command".into(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_log_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tunnet_helper_test_{}_{}", std::process::id(), name));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn rotating_log_sink_caps_total_disk_usage_at_two_files() {
+        let dir = temp_log_dir("rotate");
+        let log_path = dir.join("helper.log");
+        let backup_path = backup_log_path(&log_path);
+
+        let mut sink = RotatingLogSink::new(100, None);
+        sink.open_target(log_path.clone(), true).unwrap();
+
+        let line = b"0123456789abcdef0123456789abcdef\n"; // 33 bytes
+        for _ in 0..20 {
+            sink.write_bytes(line);
+        }
+        sink.clear_target();
+
+        let active_len = fs::metadata(&log_path).unwrap().len();
+        let backup_len = fs::metadata(&backup_path).unwrap().len();
+        assert!(active_len <= 100, "active log exceeded max: {}", active_len);
+        assert!(backup_len <= 100, "backup log exceeded max: {}", backup_len);
+        assert!(active_len + backup_len <= 200);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_target_truncate_clears_oversized_existing_log() {
+        let dir = temp_log_dir("truncate");
+        let log_path = dir.join("helper.log");
+        fs::write(&log_path, vec![b'x'; 512]).unwrap();
+
+        let mut sink = RotatingLogSink::new(100, None);
+        sink.open_target(log_path.clone(), true).unwrap();
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), 0);
+        sink.write_bytes(b"fresh\n");
+        sink.clear_target();
+        assert_eq!(fs::read(&log_path).unwrap(), b"fresh\n");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -7,7 +7,7 @@ import { Apple, Monitor, Terminal } from "lucide-react";
 import { useGithubLatestRelease } from "@/hooks/use-github-release";
 
 // Fallback configuration if API fails
-const FALLBACK_VERSION = "0.2.2";
+const FALLBACK_VERSION = "0.4.2";
 const FALLBACK_BASE_URL = `https://github.com/shafreeck/Tunnet/releases/download/v${FALLBACK_VERSION}`;
 
 const platformConfig = {
